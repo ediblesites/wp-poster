@@ -296,8 +296,11 @@ where each site entry carries `content_path`, `site_url`, `locale`, and
 
 ### 9. Clearing the cache
 
-After publishing, the SpinupWP plugin purges the page cache on its own, so no
-action is normally needed. Use `wp-post --purge` when a change bypassed that:
+After publishing, the SpinupWP plugin purges the nginx page cache on its own.
+Nothing purges Cloudflare's edge on a save: on a zone that caches HTML at the
+edge (nanopo.st keeps a 4-hour edge copy), the plain URL shows the old page
+until `wp-post --purge --file` runs or the copy expires. `--purge` clears nginx,
+then Cloudflare. Use it when a change bypassed the plugin, or to clear the edge:
 
     wp-post --purge --file content/de/my-post/index.md   # one page
     wp-post --purge --site de                            # one site
@@ -308,7 +311,9 @@ a post with `translation_set`. MSLS links are written in a way that does not
 trigger WordPress's own cache invalidation, so sibling-language pages keep
 serving a stale language switcher until purged.
 
-Requires `wp_cli_alias` in `.wp-poster.json`.
+Requires `wp_cli_alias` in `.wp-poster.json`. The Cloudflare step reads its
+token from `CLOUDFLARE_PURGE_TOKEN` or `~/.config/cloudflare/purge-token`; with
+neither, it is skipped with a note. Never print the token.
 
 ## Configuration
 

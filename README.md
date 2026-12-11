@@ -279,7 +279,8 @@ wp-post my-file.md --test --markdown
 
 ## Cache purging
 
-`--purge` clears the SpinupWP page cache. It requires exactly one scope:
+`--purge` clears the SpinupWP page cache, then Cloudflare's edge cache. It
+requires exactly one scope:
 
 | Scope                 | Clears                                            |
 |-----------------------|---------------------------------------------------|
@@ -293,8 +294,11 @@ valid together with `--purge`. Passing one without `--purge` is a hard error
 abbreviation of the unrelated `--site-url` flag and misreading it that way
 could publish to the wrong site.
 
-It never runs automatically - the SpinupWP plugin already purges on ordinary
-content updates. Reach for it when a change bypassed that, most notably after
+It never runs automatically - the SpinupWP plugin already purges nginx on
+ordinary content updates. Nothing purges Cloudflare on a save, though, so on a
+zone that caches HTML at the edge (nanopo.st has a "Cache Everything" rule with
+a 4-hour edge copy) a publish shows on the plain URL only after
+`--purge --file` or when that copy expires. Reach for it when a change bypassed that, most notably after
 MSLS translation linking: those links are written with `wp eval` and
 `update_option`, which never fires `save_post`, so the sibling-language pages
 keep serving a stale language switcher. `--purge --file` clears only the page
@@ -304,9 +308,34 @@ Add `--test` to print the commands without running them. A failure on one site
 is reported and the remaining sites are still purged; the exit code is 1 if any
 target failed.
 
-Cloudflare is deliberately not purged. These sites serve
-`cf-cache-status: DYNAMIC` for HTML, so there is nothing cached at the edge to
-clear; see `docs/superpowers/specs/2026-07-27-cache-purge-design.md`.
+### Cloudflare
+
+After nginx, `--purge` purges Cloudflare's edge cache on every zone the token
+can see. A purge of a URL the edge does not hold is harmless, so zones that do
+not cache HTML are purged too rather than detected and skipped. nginx goes
+first: the other way round, a request between the two steps would put nginx's
+old copy back at the edge.
+
+| Scope                     | Cloudflare purge                                     |
+|---------------------------|------------------------------------------------------|
+| `--file <path>`           | `files`: the post's live permalink (`wp post get`)   |
+| `--site` at a host's root | `hosts`: that host                                   |
+| `--site` under a path     | `prefixes`: `<host>/<path>/`                         |
+| `--network`               | `hosts`: each distinct host once                     |
+
+The permalink comes from WordPress, not the repo layout: a custom post type
+can be served at a different path than its content folder. A purge by URL
+clears that exact URL only; Cloudflare keys on the query string, so
+`?utm_...` copies stay until they expire.
+
+The zone is looked up from the host, then each parent domain. A host with no
+zone in the account is reported and skipped, not counted as a failure.
+
+The token is read from `CLOUDFLARE_PURGE_TOKEN`, or, when that is unset (as in
+systemd units), from `~/.config/cloudflare/purge-token` (the bare token on one
+line, mode 600). It needs Zone - Cache Purge - Purge and Zone - Zone - Read.
+`CLOUDFLARE_API_TOKEN` is never read. With no token, the Cloudflare step is
+skipped with a note and the exit code is not affected.
 
 ## Claude Code Skill
 
