@@ -3014,12 +3014,14 @@ class TestMainEdgePurge:
         mock_edge.assert_not_called()
 
     @patch('wp_post.purge_edge_after_publish', return_value=('failed', 'Authentication error'))
-    def test_failure_exits_one_and_is_reported(self, mock_edge, tmp_path, capsys):
-        with pytest.raises(SystemExit) as exc:
-            self._run(tmp_path, 'publish')
-        assert exc.value.code == 1
+    def test_failure_exits_zero_and_is_reported(self, mock_edge, tmp_path, capsys):
+        """The publish pollers read any non-zero exit as a failed publish and
+        skip the id writeback commit, but the post is live. So a failed edge
+        purge is reported, not an exit 1. A clean main() returns None."""
+        self._run(tmp_path, 'publish')
         out = capsys.readouterr()
         payload = json.loads(out.out.strip().splitlines()[-1])
+        assert payload['success'] is True
         assert payload['edge_purge_failure'] == 'Authentication error'
         assert '--purge --file' in out.err
 

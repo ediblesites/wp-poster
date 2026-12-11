@@ -331,8 +331,9 @@ A publish also purges at the edge: when WordPress answers with
 on a zone that caches HTML (nanopo.st keeps a 4-hour edge copy), where nothing
 else clears the edge on a save. Drafts, scheduled and private posts are not
 purged. If the edge purge fails, the post is still live: the summary JSON gets
-`edge_purge_failure`, the exit code is 1, and
-`wp-post --purge --file <path>` retries it. Other pages that list the post
+`edge_purge_failure`, stderr gets a warning, and the exit code stays 0, because
+callers read a non-zero exit as a failed publish. `wp-post --purge --file <path>`
+retries the purge; `--purge` on its own does exit 1 when a purge fails. Other pages that list the post
 (home page, archives) are not purged.
 
 The zone is looked up from the host, then each parent domain. A host with no

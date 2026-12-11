@@ -3373,13 +3373,15 @@ def main():
         # A published post's URL is purged at Cloudflare's edge, where a
         # zone that caches HTML would otherwise serve the old page for hours.
         # Drafts, scheduled and private posts have no public page to purge.
-        edge_failure = None
+        # A failed purge does not change the exit code: the publish pollers
+        # read any non-zero exit as a failed publish and then skip the id
+        # writeback commit, but the post is already live. The failure is in
+        # the summary JSON and on stderr instead.
         if result.get('status') == 'publish':
             status, detail = purge_edge_after_publish(result['url'])
             if status == 'ok':
                 print(f"✓ Purged Cloudflare edge: {result['url']}")
             elif status == 'failed':
-                edge_failure = detail
                 summary['edge_purge_failure'] = detail
                 print(f"⚠ Cloudflare edge purge failed: {detail}. The edge may serve the "
                       f"old page until it expires; retry with: wp-post --purge --file {args.file}",
@@ -3388,7 +3390,7 @@ def main():
                 print(f"⚠ Cloudflare edge not purged: no token (set {_CF_TOKEN_ENV}, "
                       f"or put it in {_cloudflare_token_file()})", file=sys.stderr)
         print(json.dumps(summary))
-        if msls_failures or schema_failure or edge_failure:
+        if msls_failures or schema_failure:
             sys.exit(1)
     else:
         print(json.dumps({

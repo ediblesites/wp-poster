@@ -298,7 +298,7 @@ where each site entry carries `content_path`, `site_url`, `locale`, and
 
 After publishing, the SpinupWP plugin purges the nginx page cache on its own,
 and wp-post purges the post's URL at Cloudflare's edge. If the summary JSON has
-`edge_purge_failure` (exit code 1), the post is live but the edge may serve the
+`edge_purge_failure` (the exit code is still 0), the post is live but the edge may serve the
 old page for hours: run `wp-post --purge --file <path>` to retry. Use
 `--purge` (nginx, then Cloudflare) when a change bypassed the plugin:
 
