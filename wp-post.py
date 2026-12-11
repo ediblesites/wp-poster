@@ -2326,12 +2326,203 @@ def spinupwp_purge(transport, target, timeout=_PURGE_TIMEOUT):
     return True, None
 
 
+# ---------------------------------------------------------------------------
+# Cache purging: Cloudflare's edge (issue #50)
+#
+# Some zones cache HTML at the edge (a "Cache Everything" rule, or APO), so an
+# nginx purge alone leaves Cloudflare serving the old page for hours. Every
+# zone the token can see is purged: a purge of an uncached URL is harmless,
+# and detecting which zones cache HTML would silently go stale when a rule is
+# added. The narrowest call that covers the scope is used, so a --site purge
+# never clears other hostnames that share the zone.
+# ---------------------------------------------------------------------------
+
+_CF_API = 'https://api.cloudflare.com/client/v4'
+_CF_TIMEOUT = 20
+_CF_TOKEN_ENV = 'CLOUDFLARE_PURGE_TOKEN'
+
+
+def _cloudflare_token_file():
+    """Where the purge token lives when the environment does not carry it.
+    A function so tests can substitute it."""
+    return Path.home() / '.config/cloudflare/purge-token'
+
+
+def cloudflare_token():
+    """The Cloudflare purge token, or None when there is none.
+
+    Interactive shells export CLOUDFLARE_PURGE_TOKEN; systemd units and agent
+    runs do not, so the file is the fallback. CLOUDFLARE_API_TOKEN is
+    deliberately not read: on some machines it holds an older token that
+    cannot purge, which would turn every run into a failure.
+    """
+    token = os.environ.get(_CF_TOKEN_ENV, '').strip()
+    if token:
+        return token
+    try:
+        return _cloudflare_token_file().read_text(encoding='utf-8').strip() or None
+    except OSError:
+        return None
+
+
+def cloudflare_purge_plan(scope, targets):
+    """Turn purge targets into Cloudflare purge requests.
+
+    Returns [{'label', 'host', 'body', 'target'}, ...]. A --file item has
+    body None: its permalink is looked up at run time, because the URL
+    WordPress serves (get_permalink) is not derivable from the repo.
+    A site at the root of its host is purged by host; a site under a path
+    by prefix. --network purges each distinct host once.
+    """
+    if scope == 'network':
+        plan, seen = [], set()
+        for target in targets:
+            host = urlparse(target['site_url']).hostname
+            if host and host not in seen:
+                seen.add(host)
+                plan.append({'label': host, 'host': host, 'body': {'hosts': [host]},
+                             'target': target})
+        return plan
+
+    plan = []
+    for target in targets:
+        parsed = urlparse(target['site_url'])
+        host = parsed.hostname
+        if target['post_id'] is not None:
+            body = None
+        else:
+            path = parsed.path.strip('/')
+            body = {'prefixes': [f'{host}/{path}/']} if path else {'hosts': [host]}
+        plan.append({'label': target['label'], 'host': host, 'body': body,
+                     'target': target})
+    return plan
+
+
+def lookup_permalink(transport, target, timeout=_PURGE_TIMEOUT):
+    """The live permalink of a target's post, via wp-cli. Returns (url, error)."""
+    cmd = transport + ['post', 'get', str(target['post_id']), '--field=url',
+                       f"--url={target['site_url']}"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return None, "wp-cli not found (is `wp` on PATH?)"
+    except subprocess.TimeoutExpired:
+        return None, f"wp timed out after {timeout}s"
+    except OSError as e:
+        return None, f"could not run wp: {e}"
+    url = (result.stdout or '').strip().splitlines()[-1:] if result.returncode == 0 else []
+    if not url or not url[0].startswith(('http://', 'https://')):
+        detail = (result.stderr or result.stdout or '').strip()
+        return None, f"could not read the permalink: {detail or 'no URL returned'}"
+    return url[0], None
+
+
+def _cloudflare_call(method, path, token, **kwargs):
+    """One Cloudflare API call. Returns the result, or raises RuntimeError
+    with Cloudflare's own error text (which never contains the token)."""
+    try:
+        response = getattr(requests, method)(
+            f'{_CF_API}{path}', headers={'Authorization': f'Bearer {token}'},
+            timeout=_CF_TIMEOUT, **kwargs)
+        data = response.json()
+    except (requests.RequestException, ValueError) as e:
+        raise RuntimeError(f"Cloudflare API unreachable: {e.__class__.__name__}")
+    if not data.get('success'):
+        errors = '; '.join(str(err.get('message', err)) for err in data.get('errors') or [])
+        raise RuntimeError(f"Cloudflare API {response.status_code}: {errors or 'no detail'}")
+    return data.get('result')
+
+
+def find_cloudflare_zone(host, token, cache):
+    """The id of the zone serving host, or None when the account has none.
+
+    Tries the host, then each parent domain, so a site on a subdomain finds
+    its apex zone. cache (a dict) saves repeat lookups within one run.
+    """
+    labels = host.lower().rstrip('.').split('.')
+    for i in range(len(labels) - 1):
+        name = '.'.join(labels[i:])
+        if name not in cache:
+            zones = _cloudflare_call('get', '/zones', token, params={'name': name})
+            cache[name] = zones[0]['id'] if zones else None
+        if cache[name]:
+            return cache[name]
+    return None
+
+
+def cloudflare_purge(token, host, body, zone_cache):
+    """Purge one request. Returns ('ok' | 'skipped' | 'failed', detail) and
+    never raises, so one failure does not stop the rest."""
+    try:
+        zone_id = find_cloudflare_zone(host, token, zone_cache)
+        if zone_id is None:
+            return 'skipped', 'no zone for this host in the Cloudflare account'
+        _cloudflare_call('post', f'/zones/{zone_id}/purge_cache', token, json=body)
+    except RuntimeError as e:
+        return 'failed', str(e)
+    return 'ok', None
+
+
+def _describe_cloudflare_body(body):
+    key, values = next(iter(body.items()))
+    return f"{key}: {', '.join(values)}"
+
+
+def _run_cloudflare_purge(args, scope, transport, targets):
+    """The Cloudflare half of handle_purge. Returns (purged, failed)."""
+    plan = cloudflare_purge_plan(scope, targets)
+    print("Purging Cloudflare edge cache")
+
+    if args.test:
+        for item in plan:
+            what = ('files: <permalink, looked up with wp post get>'
+                    if item['body'] is None else _describe_cloudflare_body(item['body']))
+            print(f"  [test] {item['label']:<12} {what}")
+        return 0, 0
+
+    token = cloudflare_token()
+    if not token:
+        print(f"  - skipped: no token (set {_CF_TOKEN_ENV}, or put it in "
+              f"{_cloudflare_token_file()})")
+        return 0, 0
+
+    zone_cache = {}
+    purged = failed = 0
+    for item in plan:
+        body = item['body']
+        host = item['host']
+        if body is None:
+            url, error = lookup_permalink(transport, item['target'])
+            if error:
+                failed += 1
+                print(f"  ✗ {item['label']:<12} ({error})")
+                continue
+            body = {'files': [url]}
+            host = urlparse(url).hostname
+        if args.verbose:
+            print(f"  → POST purge_cache {json.dumps(body)}")
+        status, detail = cloudflare_purge(token, host, body, zone_cache)
+        shown = _describe_cloudflare_body(body).split(': ', 1)[1]
+        if status == 'ok':
+            purged += 1
+            print(f"  ✓ {item['label']:<12} {shown}")
+        elif status == 'skipped':
+            print(f"  - {item['label']:<12} {shown}  ({detail})")
+        else:
+            failed += 1
+            print(f"  ✗ {item['label']:<12} {shown}  ({detail})")
+    return purged, failed
+
+
 def handle_purge(args):
     """Resolve the requested scope, purge each target, return an exit code.
 
     Configuration problems are reported before anything runs. Once purging
     starts, a failure on one target is recorded and the loop continues, so a
     single unreachable site cannot leave the rest of the network stale.
+
+    nginx is purged before Cloudflare: purged the other way round, a request
+    between the two steps would put nginx's old copy back at the edge.
     """
     selected = [
         ('file', args.purge_file is not None),
@@ -2376,9 +2567,12 @@ def handle_purge(args):
             failures += 1
             print(f"  ✗ {target['label']:<12} {target['site_url']}  ({error})")
 
+    cf_purged, cf_failed = _run_cloudflare_purge(args, scope, transport, targets)
+
     if args.test:
         return 0
-    purged = len(targets) - failures
+    purged = len(targets) - failures + cf_purged
+    failures += cf_failed
     mark = '✓' if failures == 0 else '✗'
     print(f"{mark} {purged} purged, {failures} failed")
     return 1 if failures else 0
@@ -2887,7 +3081,7 @@ example file:
     parser.add_argument('--raw', action='store_true', help='Post content as-is (override format frontmatter)')
     parser.add_argument('--verbose', '-v', action='store_true', help='Show detailed debug output')
     parser.add_argument('--purge', action='store_true',
-                        help='Clear the SpinupWP page cache (requires a scope selector)')
+                        help='Clear the SpinupWP page cache, then Cloudflare\'s edge cache (requires a scope selector)')
     # dest is mandatory here: a bare --file would collide with the positional
     # 'file' argument and silently parse to None.
     parser.add_argument('--file', dest='purge_file', metavar='PATH',

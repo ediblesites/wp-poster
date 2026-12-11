@@ -75,3 +75,16 @@ def mock_response():
         resp.text = text
         return resp
     return _make
+
+
+@pytest.fixture(autouse=True)
+def no_real_cloudflare_token(monkeypatch, tmp_path_factory):
+    """No test may read the machine's real Cloudflare purge token.
+
+    --purge now also purges Cloudflare. Without this, a test that runs
+    handle_purge on a machine that has the token would call the real API.
+    A test that wants a token sets CLOUDFLARE_PURGE_TOKEN itself.
+    """
+    monkeypatch.delenv("CLOUDFLARE_PURGE_TOKEN", raising=False)
+    missing = tmp_path_factory.mktemp("cf") / "no-purge-token"
+    monkeypatch.setattr(wp_post, "_cloudflare_token_file", lambda: missing)

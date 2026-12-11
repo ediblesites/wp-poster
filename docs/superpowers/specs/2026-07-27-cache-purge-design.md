@@ -241,6 +241,14 @@ change.
 
 ## Deferred: Cloudflare
 
+**Update 2026-12-11 (#50):** built. nanopo.st gained a "Cache Everything" rule
+and payperfax.com uses APO, so the edge now holds HTML. What changed from the
+plan below: the token is `CLOUDFLARE_PURGE_TOKEN` or
+`~/.config/cloudflare/purge-token`, never `CLOUDFLARE_API_TOKEN`; a root site
+and `--network` purge by `hosts` instead of `purge_everything`, so other
+hostnames in the zone are left alone; and `--file` purges the live permalink
+from `wp post get --field=url`. See the README's "Cloudflare" section.
+
 Not implemented, because it would invalidate nothing today (see findings).
 
 Revisit when a Cache Everything rule is added to a zone. At that point all

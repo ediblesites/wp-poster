@@ -3655,6 +3655,234 @@ class TestHandlePurge:
         assert mock_purge.call_args[0][1]['site_url'] == 'https://dashpadd.com'
 
 
+# ===========================================================================
+# Cache purging: Cloudflare's edge (issue #50)
+# ===========================================================================
+
+cloudflare_token = wp_post.cloudflare_token
+cloudflare_purge_plan = wp_post.cloudflare_purge_plan
+find_cloudflare_zone = wp_post.find_cloudflare_zone
+cloudflare_purge = wp_post.cloudflare_purge
+lookup_permalink = wp_post.lookup_permalink
+
+
+def _cf_response(result=None, success=True, status=200, errors=None):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.json.return_value = {'success': success, 'result': result,
+                              'errors': errors or []}
+    return resp
+
+
+class TestCloudflareToken:
+    def test_environment_variable_wins(self, monkeypatch, tmp_path):
+        token_file = tmp_path / 'purge-token'
+        token_file.write_text('from-file\n')
+        monkeypatch.setattr(wp_post, '_cloudflare_token_file', lambda: token_file)
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'from-env')
+        assert cloudflare_token() == 'from-env'
+
+    def test_file_is_the_fallback_for_systemd_and_agent_runs(self, monkeypatch, tmp_path):
+        token_file = tmp_path / 'purge-token'
+        token_file.write_text('from-file\n')
+        monkeypatch.setattr(wp_post, '_cloudflare_token_file', lambda: token_file)
+        assert cloudflare_token() == 'from-file'
+
+    def test_none_when_neither_exists(self):
+        assert cloudflare_token() is None
+
+    def test_cloudflare_api_token_is_never_used(self, monkeypatch):
+        """That name holds an older token that cannot purge on some machines."""
+        monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'read-only')
+        assert cloudflare_token() is None
+
+
+class TestCloudflarePurgePlan:
+    def test_file_target_waits_for_its_permalink(self):
+        target = {'label': 'de #412', 'site_url': 'https://e.com/de', 'post_id': 412}
+        [item] = cloudflare_purge_plan('file', [target])
+        assert item['body'] is None
+        assert item['target'] is target
+
+    def test_site_at_the_root_is_purged_by_host(self):
+        target = {'label': 'en', 'site_url': 'https://e.com', 'post_id': None}
+        [item] = cloudflare_purge_plan('site', [target])
+        assert item['body'] == {'hosts': ['e.com']}
+
+    def test_site_under_a_path_is_purged_by_prefix(self):
+        """The trailing slash keeps /de/ from also matching /demo/."""
+        target = {'label': 'de', 'site_url': 'https://e.com/de', 'post_id': None}
+        [item] = cloudflare_purge_plan('site', [target])
+        assert item['body'] == {'prefixes': ['e.com/de/']}
+
+    def test_network_purges_each_host_once(self):
+        targets = [
+            {'label': 'en', 'site_url': 'https://e.com', 'post_id': None},
+            {'label': 'de', 'site_url': 'https://e.com/de', 'post_id': None},
+            {'label': 'x', 'site_url': 'https://other.org', 'post_id': None},
+        ]
+        bodies = [i['body'] for i in cloudflare_purge_plan('network', targets)]
+        assert bodies == [{'hosts': ['e.com']}, {'hosts': ['other.org']}]
+
+
+class TestFindCloudflareZone:
+    @patch('wp_post.requests.get')
+    def test_subdomain_walks_up_to_the_apex_zone(self, mock_get):
+        mock_get.side_effect = [_cf_response([]), _cf_response([{'id': 'z1'}])]
+        assert find_cloudflare_zone('blog.e.com', 'tok', {}) == 'z1'
+        names = [c.kwargs['params']['name'] for c in mock_get.call_args_list]
+        assert names == ['blog.e.com', 'e.com']
+
+    @patch('wp_post.requests.get')
+    def test_no_zone_is_none(self, mock_get):
+        mock_get.return_value = _cf_response([])
+        assert find_cloudflare_zone('e.com', 'tok', {}) is None
+
+    @patch('wp_post.requests.get')
+    def test_lookups_are_cached(self, mock_get):
+        mock_get.return_value = _cf_response([{'id': 'z1'}])
+        cache = {}
+        find_cloudflare_zone('e.com', 'tok', cache)
+        find_cloudflare_zone('e.com', 'tok', cache)
+        assert mock_get.call_count == 1
+
+    @patch('wp_post.requests.get')
+    def test_token_goes_in_the_bearer_header(self, mock_get):
+        mock_get.return_value = _cf_response([{'id': 'z1'}])
+        find_cloudflare_zone('e.com', 'tok', {})
+        assert mock_get.call_args.kwargs['headers'] == {'Authorization': 'Bearer tok'}
+
+
+class TestCloudflarePurge:
+    @patch('wp_post.requests.post')
+    @patch('wp_post.requests.get')
+    def test_purges_the_zone(self, mock_get, mock_post):
+        mock_get.return_value = _cf_response([{'id': 'z1'}])
+        mock_post.return_value = _cf_response({'id': 'z1'})
+        body = {'files': ['https://e.com/a/']}
+        assert cloudflare_purge('tok', 'e.com', body, {}) == ('ok', None)
+        assert mock_post.call_args.args[0].endswith('/zones/z1/purge_cache')
+        assert mock_post.call_args.kwargs['json'] == body
+
+    @patch('wp_post.requests.post')
+    @patch('wp_post.requests.get')
+    def test_host_outside_the_account_is_skipped(self, mock_get, mock_post):
+        mock_get.return_value = _cf_response([])
+        status, _detail = cloudflare_purge('tok', 'e.com', {'hosts': ['e.com']}, {})
+        assert status == 'skipped'
+        mock_post.assert_not_called()
+
+    @patch('wp_post.requests.post')
+    @patch('wp_post.requests.get')
+    def test_api_error_is_a_failure_with_cloudflares_message(self, mock_get, mock_post):
+        mock_get.return_value = _cf_response([{'id': 'z1'}])
+        mock_post.return_value = _cf_response(
+            success=False, status=403, errors=[{'code': 10000, 'message': 'Authentication error'}])
+        status, detail = cloudflare_purge('secret-tok', 'e.com', {'hosts': ['e.com']}, {})
+        assert status == 'failed'
+        assert 'Authentication error' in detail
+        assert 'secret-tok' not in detail
+
+    @patch('wp_post.requests.get', side_effect=requests.ConnectionError('down'))
+    def test_unreachable_api_is_a_failure_not_a_raise(self, mock_get):
+        status, _detail = cloudflare_purge('tok', 'e.com', {'hosts': ['e.com']}, {})
+        assert status == 'failed'
+
+
+class TestLookupPermalink:
+    @patch('wp_post.subprocess.run')
+    def test_reads_the_url_field(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout='https://e.com/how-to/a/\n', stderr='')
+        assert lookup_permalink(_TRANSPORT, _POST_TARGET) == ('https://e.com/how-to/a/', None)
+        assert mock_run.call_args[0][0] == [
+            'wp', '@payperfax', 'post', 'get', '412', '--field=url', '--url=https://e.com/de']
+
+    @patch('wp_post.subprocess.run')
+    def test_wp_error_is_returned(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout='', stderr='Error: Could not find the post')
+        url, error = lookup_permalink(_TRANSPORT, _POST_TARGET)
+        assert url is None
+        assert 'Could not find the post' in error
+
+
+class TestHandlePurgeCloudflare:
+    def _file(self, root):
+        f = root / 'de' / 'content' / 'p' / 'index.md'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('---\ntitle: T\nid: 412\n---\nbody', encoding='utf-8')
+        return f
+
+    @patch('wp_post.cloudflare_purge', return_value=('ok', None))
+    @patch('wp_post.lookup_permalink', return_value=('https://e.com/de/how-to/p/', None))
+    @patch('wp_post.spinupwp_purge', return_value=(True, None))
+    def test_file_scope_purges_nginx_then_the_permalink_at_the_edge(
+            self, mock_nginx, mock_link, mock_cf, tmp_path, monkeypatch):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        order = []
+        mock_nginx.side_effect = lambda *a: order.append('nginx') or (True, None)
+        mock_cf.side_effect = lambda *a: order.append('cloudflare') or ('ok', None)
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+
+        assert handle_purge(_PurgeArgs(purge_file=str(self._file(root)))) == 0
+        assert order == ['nginx', 'cloudflare']
+        token, host, body, _cache = mock_cf.call_args[0]
+        assert (token, host, body) == ('tok', 'e.com', {'files': ['https://e.com/de/how-to/p/']})
+
+    @patch('wp_post.cloudflare_purge')
+    @patch('wp_post.spinupwp_purge', return_value=(True, None))
+    def test_no_token_skips_cloudflare_without_failing(
+            self, mock_nginx, mock_cf, tmp_path, monkeypatch, capsys):
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+        monkeypatch.chdir(root)
+
+        assert handle_purge(_PurgeArgs(purge_network=True)) == 0
+        mock_cf.assert_not_called()
+        assert 'no token' in capsys.readouterr().out
+
+    @patch('wp_post.cloudflare_purge', return_value=('failed', 'Authentication error'))
+    @patch('wp_post.spinupwp_purge', return_value=(True, None))
+    def test_cloudflare_failure_exits_one(self, mock_nginx, mock_cf, tmp_path, monkeypatch):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+        monkeypatch.chdir(root)
+
+        assert handle_purge(_PurgeArgs(purge_site='de')) == 1
+
+    @patch('wp_post.cloudflare_purge', return_value=('skipped', 'no zone'))
+    @patch('wp_post.spinupwp_purge', return_value=(True, None))
+    def test_host_outside_the_account_does_not_fail(self, mock_nginx, mock_cf, tmp_path, monkeypatch):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+        monkeypatch.chdir(root)
+
+        assert handle_purge(_PurgeArgs(purge_site='de')) == 0
+
+    @patch('wp_post.cloudflare_purge')
+    @patch('wp_post.lookup_permalink', return_value=(None, 'could not read the permalink'))
+    @patch('wp_post.spinupwp_purge', return_value=(True, None))
+    def test_permalink_failure_exits_one_without_a_cloudflare_call(
+            self, mock_nginx, mock_link, mock_cf, tmp_path, monkeypatch):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+
+        assert handle_purge(_PurgeArgs(purge_file=str(self._file(root)))) == 1
+        mock_cf.assert_not_called()
+
+    @patch('wp_post.cloudflare_purge')
+    @patch('wp_post.lookup_permalink')
+    @patch('wp_post.spinupwp_purge')
+    def test_test_mode_shows_the_plan_and_calls_nothing(
+            self, mock_nginx, mock_link, mock_cf, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        root = _scaffold_network_map(tmp_path, _PURGE_SITES)
+        monkeypatch.chdir(root)
+
+        assert handle_purge(_PurgeArgs(purge_network=True, test=True)) == 0
+        mock_link.assert_not_called()
+        mock_cf.assert_not_called()
+        assert 'hosts: e.com' in capsys.readouterr().out
+
+
 class TestPurgeArgparseWiring:
     def test_dash_dash_file_does_not_collide_with_positional(self):
         """Regression: --file without an explicit dest silently nulls the value."""
