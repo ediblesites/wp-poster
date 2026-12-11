@@ -248,6 +248,8 @@ plan below: the token is `CLOUDFLARE_PURGE_TOKEN` or
 and `--network` purge by `hosts` instead of `purge_everything`, so other
 hostnames in the zone are left alone; and `--file` purges the live permalink
 from `wp post get --field=url`. See the README's "Cloudflare" section.
+Also built, on Adam's decision: a publish with `status: publish` purges the
+post's URL at the edge, so `--purge` is no longer the only edge purge.
 
 Not implemented, because it would invalidate nothing today (see findings).
 
