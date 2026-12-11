@@ -296,11 +296,11 @@ where each site entry carries `content_path`, `site_url`, `locale`, and
 
 ### 9. Clearing the cache
 
-After publishing, the SpinupWP plugin purges the nginx page cache on its own.
-Nothing purges Cloudflare's edge on a save: on a zone that caches HTML at the
-edge (nanopo.st keeps a 4-hour edge copy), the plain URL shows the old page
-until `wp-post --purge --file` runs or the copy expires. `--purge` clears nginx,
-then Cloudflare. Use it when a change bypassed the plugin, or to clear the edge:
+After publishing, the SpinupWP plugin purges the nginx page cache on its own,
+and wp-post purges the post's URL at Cloudflare's edge. If the summary JSON has
+`edge_purge_failure` (exit code 1), the post is live but the edge may serve the
+old page for hours: run `wp-post --purge --file <path>` to retry. Use
+`--purge` (nginx, then Cloudflare) when a change bypassed the plugin:
 
     wp-post --purge --file content/de/my-post/index.md   # one page
     wp-post --purge --site de                            # one site

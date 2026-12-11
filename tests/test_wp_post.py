@@ -2957,6 +2957,82 @@ class TestMainMslsExit:
         assert "msls_failures" not in payload
 
 
+class TestPublishReportsStatus:
+    @patch("wp_post.requests.post")
+    @patch("wp_post.requests.get")
+    def test_result_carries_the_status_wordpress_returned(
+            self, mock_get, mock_post, wp, md_file, mock_response):
+        path = md_file({"title": "P"}, "body")
+        mock_post.return_value = mock_response(201, {
+            "id": 12, "link": "https://example.com/p/", "status": "publish",
+            "title": {"rendered": "P"},
+        })
+        assert wp.post_to_wordpress(path, raw=True)["status"] == "publish"
+
+
+purge_edge_after_publish = wp_post.purge_edge_after_publish
+
+
+class TestPurgeEdgeAfterPublish:
+    def test_no_token_is_skipped(self):
+        assert purge_edge_after_publish('https://e.com/p/') == ('skipped', 'no Cloudflare token')
+
+    @patch('wp_post.cloudflare_purge', return_value=('ok', None))
+    def test_purges_the_url_in_its_hosts_zone(self, mock_cf, monkeypatch):
+        monkeypatch.setenv('CLOUDFLARE_PURGE_TOKEN', 'tok')
+        assert purge_edge_after_publish('https://e.com/how-to/p/') == ('ok', None)
+        token, host, body, _cache = mock_cf.call_args[0]
+        assert (token, host, body) == ('tok', 'e.com', {'files': ['https://e.com/how-to/p/']})
+
+
+class TestMainEdgePurge:
+    """A publish purges the post's URL at Cloudflare's edge (issue #50, Q3)."""
+
+    def _run(self, tmp_path, status, argv_extra=()):
+        f = tmp_path / "post.md"
+        f.write_text("---\ntitle: T\nformat: raw\n---\nbody", encoding="utf-8")
+        result = {"success": True, "id": 50, "url": "https://example.com/p/",
+                  "title": "T", "status": status}
+        with patch.object(wp_post.WordPressPost, "post_to_wordpress", return_value=result), \
+             patch("wp_post.load_config", return_value={
+                 "site_url": "https://example.com", "username": "u", "app_password": "p"}), \
+             patch("sys.argv", ["wp-post", "--site-url", "https://example.com",
+                                "--username", "u", "--app-password", "p",
+                                *argv_extra, str(f)]):
+            wp_post.main()
+
+    @patch('wp_post.purge_edge_after_publish', return_value=('ok', None))
+    def test_published_post_is_purged(self, mock_edge, tmp_path, capsys):
+        self._run(tmp_path, 'publish')
+        mock_edge.assert_called_once_with('https://example.com/p/')
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert 'edge_purge_failure' not in payload
+
+    @patch('wp_post.purge_edge_after_publish')
+    def test_draft_is_not_purged(self, mock_edge, tmp_path):
+        self._run(tmp_path, 'draft')
+        mock_edge.assert_not_called()
+
+    @patch('wp_post.purge_edge_after_publish', return_value=('failed', 'Authentication error'))
+    def test_failure_exits_one_and_is_reported(self, mock_edge, tmp_path, capsys):
+        with pytest.raises(SystemExit) as exc:
+            self._run(tmp_path, 'publish')
+        assert exc.value.code == 1
+        out = capsys.readouterr()
+        payload = json.loads(out.out.strip().splitlines()[-1])
+        assert payload['edge_purge_failure'] == 'Authentication error'
+        assert '--purge --file' in out.err
+
+    def test_no_token_warns_but_exits_zero(self, tmp_path, capsys):
+        self._run(tmp_path, 'publish')
+        assert 'no token' in capsys.readouterr().err
+
+    @patch('wp_post.purge_edge_after_publish', return_value=('skipped', 'no zone for this host'))
+    def test_host_outside_the_account_is_quiet(self, mock_edge, tmp_path, capsys):
+        self._run(tmp_path, 'publish')
+        assert 'Cloudflare' not in capsys.readouterr().err
+
+
 class TestMainSchemaFailureExit:
     """main() must reflect Rank Math schema-write failures in its machine-readable
     output and exit code, mirroring the msls_failures surface (issue #24)."""

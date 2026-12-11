@@ -1205,7 +1205,8 @@ class WordPressPost:
                 'success': True,
                 'id': post_id,
                 'url': post['link'],
-                'title': post['title']['rendered']
+                'title': post['title']['rendered'],
+                'status': post.get('status'),
             }
             # The post is already live; MSLS linking failures are surfaced
             # separately so they aren't masked as a clean success (issue #11).
@@ -2463,6 +2464,23 @@ def cloudflare_purge(token, host, body, zone_cache):
     return 'ok', None
 
 
+def purge_edge_after_publish(url):
+    """Purge one just-published URL from Cloudflare's edge (issue #50, Q3).
+
+    The SpinupWP plugin purges nginx on save_post, inside the REST request,
+    so by the time the publish returns only the edge can still hold the old
+    page. Returns ('ok' | 'skipped' | 'failed', detail) and never raises:
+    the post is already live whatever happens here.
+    """
+    token = cloudflare_token()
+    if not token:
+        return 'skipped', 'no Cloudflare token'
+    host = urlparse(url).hostname
+    if not host:
+        return 'failed', f'no host in {url!r}'
+    return cloudflare_purge(token, host, {'files': [url]}, {})
+
+
 def _describe_cloudflare_body(body):
     key, values = next(iter(body.items()))
     return f"{key}: {', '.join(values)}"
@@ -3352,8 +3370,25 @@ def main():
         # the stderr warning has scrolled past; not a failure, no exit code.
         if result.get('description_overwrite'):
             summary['description_overwrite'] = result['description_overwrite']
+        # A published post's URL is purged at Cloudflare's edge, where a
+        # zone that caches HTML would otherwise serve the old page for hours.
+        # Drafts, scheduled and private posts have no public page to purge.
+        edge_failure = None
+        if result.get('status') == 'publish':
+            status, detail = purge_edge_after_publish(result['url'])
+            if status == 'ok':
+                print(f"✓ Purged Cloudflare edge: {result['url']}")
+            elif status == 'failed':
+                edge_failure = detail
+                summary['edge_purge_failure'] = detail
+                print(f"⚠ Cloudflare edge purge failed: {detail}. The edge may serve the "
+                      f"old page until it expires; retry with: wp-post --purge --file {args.file}",
+                      file=sys.stderr)
+            elif detail == 'no Cloudflare token':
+                print(f"⚠ Cloudflare edge not purged: no token (set {_CF_TOKEN_ENV}, "
+                      f"or put it in {_cloudflare_token_file()})", file=sys.stderr)
         print(json.dumps(summary))
-        if msls_failures or schema_failure:
+        if msls_failures or schema_failure or edge_failure:
             sys.exit(1)
     else:
         print(json.dumps({

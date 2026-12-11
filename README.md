@@ -295,10 +295,8 @@ abbreviation of the unrelated `--site-url` flag and misreading it that way
 could publish to the wrong site.
 
 It never runs automatically - the SpinupWP plugin already purges nginx on
-ordinary content updates. Nothing purges Cloudflare on a save, though, so on a
-zone that caches HTML at the edge (nanopo.st has a "Cache Everything" rule with
-a 4-hour edge copy) a publish shows on the plain URL only after
-`--purge --file` or when that copy expires. Reach for it when a change bypassed that, most notably after
+ordinary content updates, and a publish purges the post's own URL at
+Cloudflare's edge (see "Cloudflare" below). Reach for it when a change bypassed that, most notably after
 MSLS translation linking: those links are written with `wp eval` and
 `update_option`, which never fires `save_post`, so the sibling-language pages
 keep serving a stale language switcher. `--purge --file` clears only the page
@@ -327,6 +325,15 @@ The permalink comes from WordPress, not the repo layout: a custom post type
 can be served at a different path than its content folder. A purge by URL
 clears that exact URL only; Cloudflare keys on the query string, so
 `?utm_...` copies stay until they expire.
+
+A publish also purges at the edge: when WordPress answers with
+`status: publish`, wp-post purges the post's URL from that reply. This matters
+on a zone that caches HTML (nanopo.st keeps a 4-hour edge copy), where nothing
+else clears the edge on a save. Drafts, scheduled and private posts are not
+purged. If the edge purge fails, the post is still live: the summary JSON gets
+`edge_purge_failure`, the exit code is 1, and
+`wp-post --purge --file <path>` retries it. Other pages that list the post
+(home page, archives) are not purged.
 
 The zone is looked up from the host, then each parent domain. A host with no
 zone in the account is reported and skipped, not counted as a failure.
